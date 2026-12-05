@@ -192,6 +192,7 @@ jobs:
           if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
             KS_FILE="${RUNNER_TEMP}/nur-release.jks"
             printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KS_FILE"
+            test -s "$KS_FILE" || { echo "::error::Decoded NUR_KEYSTORE_BASE64 is empty"; exit 1; }
             chmod 600 "$KS_FILE"
             echo "NUR_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
             echo "RELEASE_SIGNED=true" >> "$GITHUB_ENV"
@@ -228,11 +229,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
           STAGE="${RUNNER_TEMP}/nur-release-stage"
           mkdir -p "$STAGE"
-          AAB_SRC="$(ls app/build/outputs/bundle/release/*.aab | head -n1)"
-          APK_SRC="$(ls app/build/outputs/apk/release/*.apk | head -n1)"
+          aabs=(app/build/outputs/bundle/release/*.aab)
+          apks=(app/build/outputs/apk/release/*.apk)
+          test "${#aabs[@]}" -gt 0 || { echo "::error::No release AAB produced"; exit 1; }
+          test "${#apks[@]}" -gt 0 || { echo "::error::No release APK produced"; exit 1; }
+          AAB_SRC="${aabs[0]}"
+          APK_SRC="${apks[0]}"
           MAP_SRC="app/build/outputs/mapping/release/mapping.txt"
+          test -f "$MAP_SRC" || { echo "::error::No R8 mapping.txt produced"; exit 1; }
           cp "$AAB_SRC" "$STAGE/Nur-${NUR_VERSION}-release.aab"
           cp "$APK_SRC" "$STAGE/Nur-${NUR_VERSION}-release.apk"
           cp "$MAP_SRC" "$STAGE/mapping.txt"
@@ -259,7 +266,9 @@ jobs:
           def data_offset(fp, info):
               fp.seek(info.header_offset)
               hdr = fp.read(30)
-              _, _, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack("<IHHHHHIIIHHH", hdr)
+              sig, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack("<IHHHHHIIIHH", hdr)
+              if sig != 0x04034B50:
+                  raise RuntimeError(f"Bad ZIP local header {hex(sig)} for {info.filename}")
               return info.header_offset + 30 + fn_len + ex_len
 
           errors = []
@@ -284,6 +293,18 @@ jobs:
               raise SystemExit("\n".join(errors))
           print("16 KB alignment check passed.")
           PYTHON
+
+          ZIPALIGN=""
+          for bt in 36.0.0 35.0.0; do
+            if [ -x "${ANDROID_HOME}/build-tools/${bt}/zipalign" ]; then
+              ZIPALIGN="${ANDROID_HOME}/build-tools/${bt}/zipalign"
+              break
+            fi
+          done
+          if [ -n "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -c -P 16 4 "$APK_SRC"
+            echo "zipalign -c -P 16 4 passed."
+          fi
       - name: Clean up temporary release keystore
         if: always()
         shell: bash

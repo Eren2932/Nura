@@ -112,6 +112,8 @@ jobs:
               f.write(f"### Built source: Nur {version} (versionCode {code})\nArchive: `{source}`\n")
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write("PROJECT_ROOT=" + str(root) + "\n")
+              f.write("NUR_VERSION=" + version + "\n")
+              f.write("NUR_VERSION_CODE=" + code + "\n")
           PYTHON
       - uses: actions/setup-java@v4
         with:
@@ -130,19 +132,24 @@ jobs:
           SDKMANAGER="$(command -v sdkmanager || ls "$SDK"/cmdline-tools/*/bin/sdkmanager | head -n1)"
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-35" "build-tools;35.0.0" "platform-tools" 2>&1 | tail -n 5 || true
+          "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0" "platform-tools" 2>&1 | tail -n 5 || true
           ls "$SDK/platforms" "$SDK/build-tools"
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.11.1'
       - name: Static and data checks
         working-directory: ${{ env.PROJECT_ROOT }}
         run: |
+          python3 tools/verify_feature_baselines.py
+          python3 tools/verify_home_menu_fit.py
           python3 tools/check_compose_actions.py
           python3 tools/check_ui_test_literals.py
+          python3 tools/check_trailing_lambda.py
           python3 tools/test_compose_actions.py
           python3 tools/kt_sanity.py
           python3 tools/kt_symbols.py
+          python3 tools/check_visibility.py
+          python3 tools/test_check_visibility.py
           python3 tools/kt_accessor_clash.py
           python3 tools/test_kt_accessor_clash.py
           python3 tools/source_audit.py
@@ -152,27 +159,138 @@ jobs:
           python3 tools/verify_cities.py
           python3 tools/verify_uz_table.py
           python3 tools/test_build_regressions.py
+          python3 tools/verify_names.py
+          python3 tools/verify_names_excerpts.py
           python3 tools/verify_learn.py
           python3 tools/quran_data.py check
           python3 tools/tajweed.py check
           python3 tools/hifz_hints.py check
+          python3 tools/verify_tasbih.py
+          python3 tools/verify_month_motion.py
+          python3 tools/verify_reading_metrics.py
           python3 tools/check_compose_specs.py
           python3 tools/check_compose_imports.py
           python3 tools/audio_manifest.py
           python3 tools/check_launcher_icons.py
+          python3 tools/wallpapers.py check
+          python3 tools/home_icons.py check
+          python3 tools/check_splash.py
+          python3 tools/check_shell.py
+          python3 tools/test_check_splash.py
           python3 tools/test_fonts.py
           python3 -m pip install --quiet --disable-pip-version-check fonttools brotli
           python3 tools/fonts.py check
+      - name: Prepare release signing keystore (if configured in GitHub Secrets)
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.NUR_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.NUR_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NUR_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.NUR_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            KS_FILE="${RUNNER_TEMP}/nur-release.jks"
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KS_FILE"
+            chmod 600 "$KS_FILE"
+            echo "NUR_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "RELEASE_SIGNED=true" >> "$GITHUB_ENV"
+            echo "Release signing enabled (keystore decoded outside workspace)."
+          elif [ -n "$KEYSTORE_B64" ] || [ -n "$KEYSTORE_PASS" ] || [ -n "$KEY_ALIAS" ] || [ -n "$KEY_PASS" ]; then
+            echo "::error::Partial signing configuration detected. Set all four secrets: NUR_KEYSTORE_BASE64, NUR_KEYSTORE_PASSWORD, NUR_KEY_ALIAS, NUR_KEY_PASSWORD."
+            exit 1
+          else
+            echo "RELEASE_SIGNED=false" >> "$GITHUB_ENV"
+            echo "Release signing secrets not configured; building release APK with debug test key."
+          fi
       - name: Compile app and every test source set first
         working-directory: ${{ env.PROJECT_ROOT }}
         run: |
           set -o pipefail
           gradle --no-daemon :app:compileDebugKotlin :app:compileReleaseKotlin :app:compileDebugUnitTestKotlin :app:compileDebugAndroidTestKotlin --stacktrace 2>&1 | tee build.log
-      - name: Unit tests, lint and both APKs
+      - name: Unit tests, lint, APKs and release AAB
         working-directory: ${{ env.PROJECT_ROOT }}
+        env:
+          NUR_KEYSTORE_PASSWORD: ${{ secrets.NUR_KEYSTORE_PASSWORD }}
+          NUR_KEY_ALIAS: ${{ secrets.NUR_KEY_ALIAS }}
+          NUR_KEY_PASSWORD: ${{ secrets.NUR_KEY_PASSWORD }}
         run: |
           set -o pipefail
-          gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest --stacktrace 2>&1 | tee -a build.log
+          EXTRA_ARGS=()
+          if [ "${RELEASE_SIGNED:-false}" != "true" ]; then
+            EXTRA_ARGS+=("-PNUR_ALLOW_DEBUG_SIGNING=true")
+          fi
+          gradle --no-daemon "${EXTRA_ARGS[@]}" \
+            :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:assembleDebugAndroidTest \
+            --stacktrace 2>&1 | tee -a build.log
+      - name: Verify 16 KB ELF/ZIP alignment and stage release artifacts
+        working-directory: ${{ env.PROJECT_ROOT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/nur-release-stage"
+          mkdir -p "$STAGE"
+          AAB_SRC="$(ls app/build/outputs/bundle/release/*.aab | head -n1)"
+          APK_SRC="$(ls app/build/outputs/apk/release/*.apk | head -n1)"
+          MAP_SRC="app/build/outputs/mapping/release/mapping.txt"
+          cp "$AAB_SRC" "$STAGE/Nur-${NUR_VERSION}-release.aab"
+          cp "$APK_SRC" "$STAGE/Nur-${NUR_VERSION}-release.apk"
+          cp "$MAP_SRC" "$STAGE/mapping.txt"
+          echo "RELEASE_STAGE=$STAGE" >> "$GITHUB_ENV"
+
+          python3 - "$AAB_SRC" "$APK_SRC" <<'PYTHON'
+          import os, struct, sys, zipfile
+
+          def check_elf_16k(data):
+              if data[:4] != b"\x7fELF" or data[4] != 2:
+                  return True, "32-bit/non-ELF"
+              end = "<" if data[5] == 1 else ">"
+              e_phoff, = struct.unpack_from(end + "Q", data, 32)
+              e_phentsize, e_phnum = struct.unpack_from(end + "HH", data, 54)
+              aligns = []
+              for i in range(e_phnum):
+                  off = e_phoff + i * e_phentsize
+                  p_type, _, _, _, _, _, _, p_align = struct.unpack_from(end + "IIQQQQQQ", data, off)
+                  if p_type == 1:
+                      aligns.append(p_align)
+              ok = bool(aligns) and all(a >= 0x4000 and (a % 0x4000 == 0) for a in aligns)
+              return ok, f"PT_LOAD p_align={[hex(a) for a in aligns]}"
+
+          def data_offset(fp, info):
+              fp.seek(info.header_offset)
+              hdr = fp.read(30)
+              _, _, _, _, _, _, _, _, _, _, fn_len, ex_len = struct.unpack("<IHHHHHIIIHHH", hdr)
+              return info.header_offset + 30 + fn_len + ex_len
+
+          errors = []
+          lines = ["### 16 KB Page Size Alignment Check", ""]
+          for pkg in sys.argv[1:]:
+              with open(pkg, "rb") as fp, zipfile.ZipFile(fp) as z:
+                  sos = [i for i in z.infolist() if i.filename.endswith(".so")]
+                  lines.append(f"- `{os.path.basename(pkg)}`: {len(sos)} native `.so` entries")
+                  for info in sos:
+                      is_64 = ("arm64-v8a" in info.filename) or ("x86_64" in info.filename)
+                      elf_ok, detail = check_elf_16k(z.read(info))
+                      if is_64 and not elf_ok:
+                          errors.append(f"{pkg}: {info.filename} failed ELF 16 KB check ({detail})")
+                      if pkg.endswith(".apk") and is_64 and info.compress_type == zipfile.ZIP_STORED:
+                          off = data_offset(fp, info)
+                          if off % 16384 != 0:
+                              errors.append(f"{pkg}: {info.filename} ZIP offset {hex(off)} not 16 KB aligned")
+                      print(f"  {os.path.basename(pkg)} -> {info.filename}: {detail} (stored={info.compress_type == 0})")
+          with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as s:
+              s.write("\n".join(lines) + "\n")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("16 KB alignment check passed.")
+          PYTHON
+      - name: Clean up temporary release keystore
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${NUR_KEYSTORE_PATH:-}" ] && [ -f "$NUR_KEYSTORE_PATH" ]; then
+            rm -f "$NUR_KEYSTORE_PATH"
+          fi
       - name: Reports and build log
         if: always()
         uses: actions/upload-artifact@v4
@@ -186,10 +304,36 @@ jobs:
         with:
           name: nur-debug-apk
           path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/debug/*.apk
-      - uses: actions/upload-artifact@v4
+      - name: Upload signed release AAB (Google Play)
+        if: env.RELEASE_SIGNED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nur-${{ env.NUR_VERSION }}-release-aab
+          path: ${{ env.RELEASE_STAGE }}/Nur-${{ env.NUR_VERSION }}-release.aab
+      - name: Upload signed release APK (RuStore & device install)
+        if: env.RELEASE_SIGNED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nur-${{ env.NUR_VERSION }}-release-apk
+          path: ${{ env.RELEASE_STAGE }}/Nur-${{ env.NUR_VERSION }}-release.apk
+      - name: Upload R8 deobfuscation mapping.txt (Google Play Console)
+        if: env.RELEASE_SIGNED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nur-${{ env.NUR_VERSION }}-mapping
+          path: ${{ env.RELEASE_STAGE }}/mapping.txt
+      - name: Upload release APK (test key fallback)
+        if: env.RELEASE_SIGNED != 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: nur-release-apk-test-key
           path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/release/*.apk
+      - name: Upload R8 mapping.txt (test build)
+        if: env.RELEASE_SIGNED != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nur-release-mapping
+          path: ${{ env.PROJECT_ROOT }}/app/build/outputs/mapping/release/mapping.txt
       - uses: actions/upload-artifact@v4
         with:
           name: nur-ui-test-apk
